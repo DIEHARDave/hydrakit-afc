@@ -1,0 +1,461 @@
+# M1D_AFC: AFC-Klipper-Add-On on the Sovol M1D
+#
+# AFC expects one Klipper extruder per toolhead. The M1D has two: `extruder`
+# (T0, the fixed head) and `flexible_extruder`, which the six changeable heads
+# T1-T6 share, each with a heater of its own (`heater_generic Nozzle_1..6`).
+# This module gives AFC what it expects, without a change to AFC or to Sovol's
+# files:
+#   - a stand-in extruder object for each changeable head (extruder1..6)
+#   - which head is on the carriage, from Sovol's nozzle changer
+#   - filament states, from Sovol's sensors
+#   - load and unload commands which use Sovol's own feeder macros
+#   - T0-T6, M104 and M109 which mean AFC's mapped lane in a print file and
+#     the physical head inside Sovol's own macros
+#
+# [m1d_afc] has to come before the first [AFC...] section.
+#
+# Copyright (C) 2026 DIEHARDave
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
+
+HEADS = 6                       # changeable heads, T1..T6
+FLEX = 'flexible_extruder'
+POLL = .5
+STABLE = 1.                     # s a sensor's state has to last
+FEED_TIMEOUT = 300.
+
+# Sovol's commands which name heads (T{n}, M104/M109 T{n}) by their place in
+# the printer. A name which isn't there is skipped.
+PHYSICAL = """
+    G28 START_PRINT END_PRINT CANCEL_PRINT PAUSE RESUME _T_INNER
+    _TOOL_CHANGE _TOOL_CHANGE_PHASE_POST_PLAN _GRAB_NOZZLE _PLACE_NOZZLE
+    _INPUT_SHAPER _TIMEOUT_CLEAN_NOZZLE _TIMEOUT_CLEAN_NOZZLE_MOVE
+    _CHECK_AND_CLEAN_NOZZLE _HEATING_NOZZLE _CLEAR_EXTRUDER_COOLING
+    _AUX_PREHEAT _MEMORY_NOZZLE _FLEXIBL_LOAD_FILAMENT _FLEXIBL_UNLOAD_FILAMENT
+    _EXTRUDERF_LOAD _EXTRUDERF_UNLOAD _CLEAR_EXTRUDER_FILAMENT_COOLING
+    _CLEAR_EXTRUDER_FILAMENT_MORE_COOLING _QUIT_PROCESS _TOOL_LOCATE_XYZ
+    _AUTO_CALC_X_ROT AUX_FEED_UNLOAD_SYNC_SEQUENCE _CLOG_RETRY_NOZZLE
+    Z_OFFSET_CALIBRATION QUAD_GANTRY_LEVEL BED_MESH_CALIBRATE
+""".split()
+
+
+class HeadExtruder:
+    """What AFC uses of a toolhead's extruder, for one of T1-T6. It has no
+    get_status, so Moonraker and the screens don't list it."""
+    def __init__(self, bridge, head):
+        self.bridge = bridge
+        self.head = head
+        self.name = 'extruder%d' % head
+        self.position = 0.      # filament this head has used, mm
+
+    def get_name(self):
+        return self.name
+
+    def get_heater(self):
+        return self.bridge.heater(self.head)
+
+    def get_trapq(self):
+        # (motion_report asks every extruder1, extruder2 ... for it)
+        return self.bridge.flex.get_trapq()
+
+    @property
+    def extruder_stepper(self):
+        return self.bridge.flex.extruder_stepper
+
+    def find_past_position(self, print_time):
+        self.bridge.track(print_time)
+        return self.position
+
+
+class M1DAFC:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object('gcode')
+        if (not config.has_section(FLEX)
+                or not config.has_section('nozzle_changer')):
+            raise config.error("[m1d_afc] is for the Sovol M1D: this config has"
+                               " no [flexible_extruder] or [nozzle_changer]")
+        if self.printer.lookup_object('AFC', None) is not None:
+            raise config.error("[m1d_afc] has to come before the first [AFC]"
+                               " section: include it first")
+        extra = config.get('physical_macros', '')
+        self.physical_names = PHYSICAL + extra.replace(',', ' ').split()
+        self.depth = 0          # inside this many of Sovol's own commands
+        self.busy = False       # our own load or unload is running
+        self.changer = self.feeder = self.toolhead = None
+        self.flex_position = None
+        self.last_extruder = None
+        self.seen = {}          # sensor: (state, since)
+        self.extruders = {}     # head: AFC_extruder
+        self.standins = {}
+        for n in range(1, HEADS + 1):
+            self.standins[n] = HeadExtruder(self, n)
+            self.printer.add_object('extruder%d' % n, self.standins[n])
+        # (before AFC is loaded: this handler has to run before AFC's)
+        self.printer.register_event_handler('klippy:connect', self.connect)
+        self.printer.register_event_handler('klippy:ready', self.ready)
+        self.afc = self.printer.load_object(config, 'AFC')
+        self.function = self.printer.load_object(config, 'AFC_functions')
+        # AFC takes these from the instance when it registers its commands
+        self.afc_change_tool = self.afc.cmd_CHANGE_TOOL
+        self.afc.cmd_CHANGE_TOOL = self.cmd_change_tool
+        self.afc.cmd_AFC_M104 = self.cmd_m104
+        self.afc.cmd_AFC_M109 = self.cmd_m109
+        self.function.get_current_extruder = self.current_extruder
+        self.afc_save_pos = self.afc.save_pos
+        self.afc.save_pos = self.save_pos
+        self.afc_restore_pos = self.afc.restore_pos
+        self.afc.restore_pos = self.restore_pos
+        self.saved_head = None
+        self.gcode.register_command('AFC_HEAD_LOAD', self.cmd_load,
+                                    desc="Load a head with Sovol's feeder")
+        self.gcode.register_command('AFC_HEAD_UNLOAD', self.cmd_unload,
+                                    desc="Unload a head with Sovol's feeder")
+        self.gcode.register_command('AFC_HEAD_STATUS', self.cmd_status,
+                                    desc="What M1D_AFC sees")
+
+    # setup
+    def connect(self):
+        look = self.printer.lookup_object
+        self.toolhead = look('toolhead')
+        self.changer = look('nozzle_changer')
+        self.feeder = look('auxiliary_feed', None)
+        for name, ext in self.printer.lookup_objects('AFC_extruder'):
+            head = self.head_of(ext.th_extruder_name)
+            if head is None:
+                raise self.printer.config_error(
+                    "[%s]: extruder_name has to be extruder, or extruder1 to"
+                    " extruder%d" % (name, HEADS))
+            self.extruders[head] = ext
+            ext.on_shuttle = (lambda e=ext:
+                              self.current_extruder() == e.th_extruder_name)
+            if ext.tc_lane is not None:
+                ext.tc_lane.activate_toolhead_extruder = (
+                    lambda h=head: self.after_swap(h))
+
+    def ready(self):
+        # A command is wrapped where it is registered, so the names AFC gave
+        # Sovol's PAUSE and RESUME count too
+        names = set(self.physical_names)
+        for n in list(names):
+            names.add('_AFC_RENAMED_%s_' % n)
+        # AFC's own PAUSE and RESUME stay as they are: they call Sovol's
+        for n in ('PAUSE', 'RESUME'):
+            names.discard(n)
+        for handlers in (self.gcode.ready_gcode_handlers,
+                         self.gcode.base_gcode_handlers):
+            for n in names:
+                func = handlers.get(n)
+                if func is not None and not hasattr(func, 'm1d_afc'):
+                    handlers[n] = self.wrap(func)
+        self.last_extruder = self.current_extruder()
+        self.reactor.register_timer(self.poll, self.reactor.monotonic() + POLL)
+
+    def wrap(self, func):
+        def physical(gcmd):
+            self.depth += 1
+            try:
+                return func(gcmd)
+            finally:
+                self.depth -= 1
+        physical.m1d_afc = True
+        return physical
+
+    @property
+    def flex(self):
+        return self.printer.lookup_object(FLEX)
+
+    # heads
+    def head_of(self, name):
+        if name == 'extruder':
+            return 0
+        num = name[8:] if name.startswith('extruder') else ''
+        if num.isdigit() and 1 <= int(num) <= HEADS:
+            return int(num)
+        return None
+
+    def heater(self, head):
+        if not head:
+            return self.printer.lookup_object('extruder').get_heater()
+        return self.printer.lookup_object('heaters').lookup_heater(
+            'Nozzle_%d' % head)
+
+    def carriage_head(self):
+        head = self.changer.get_current_nozzle_id()
+        return head if 1 <= head <= HEADS else None
+
+    def current_head(self):
+        name = self.toolhead.get_extruder().get_name()
+        if name == 'extruder':
+            return 0
+        return self.carriage_head() if name == FLEX else None
+
+    def current_extruder(self):
+        head = self.current_head()
+        if head is None or head not in self.extruders:
+            return None
+        return self.extruders[head].th_extruder_name
+
+    def after_swap(self, head):
+        # In place of AFC's activation: Sovol's macro did it. An error here
+        # makes AFC pause the print instead of going on with the wrong head.
+        if self.current_head() != head:
+            raise self.gcode.error(
+                "M1D_AFC: T%d was not picked up (disabled, or a nozzle changer"
+                " fault)" % head)
+        self.sync(head, self.reactor.monotonic(), now=True)
+
+    def save_pos(self):
+        had = self.afc.position_saved
+        self.afc_save_pos()
+        if self.afc.position_saved and not had:
+            self.saved_head = self.current_head()
+
+    def restore_pos(self, move_z_first=True):
+        # The two carriages don't reach the same X, and Sovol's change leaves
+        # the new head beside the bed for the slicer's next move. So AFC only
+        # goes back to a place the same head was at; Z and the rest as usual.
+        if self.afc.position_saved and self.current_head() != self.saved_head:
+            pos = self.afc.gcode_move.last_position
+            self.afc.last_gcode_position[:2] = pos[:2]
+        self.afc_restore_pos(move_z_first)
+
+    def track(self, print_time):
+        pos = self.flex.find_past_position(print_time)
+        if self.flex_position is not None:
+            head = self.carriage_head()
+            if head is not None:
+                self.standins[head].position += pos - self.flex_position
+        self.flex_position = pos
+
+    # filament
+    def sensor(self, name):
+        obj = self.printer.lookup_object('filament_switch_sensor ' + name, None)
+        return obj is not None and bool(obj.runout_helper.filament_present)
+
+    def feeder_sensor(self, head):
+        if not head:
+            return self.sensor('nozzle_filament_0')
+        channel = head
+        if self.feeder is not None:
+            channel = self.feeder.nozzle_to_channel[head]
+        return self.sensor('fil_t%d' % channel)
+
+    def nozzle_sensor(self, head):
+        """Filament at the nozzle, or None if the printer can't tell now (the
+        sensor is on the carriage: a parked head has none)"""
+        if not head:
+            return self.sensor('nozzle_filament_0')
+        status = self.changer.get_status(self.reactor.monotonic())
+        if (self.carriage_head() != head or status['lock_status'] != 'LOCKED'
+                or status['system_state'] != 'IDLE'):
+            return None
+        return self.sensor('nozzle_filament_1')
+
+    def feeder_busy(self):
+        run = getattr(self.feeder, 'runtime', None)
+        return run is not None and (run.loading or run.unloading)
+
+    def settled(self, key, state, eventtime):
+        old = self.seen.get(key)
+        if old is None or old[0] != state:
+            self.seen[key] = (state, eventtime)
+            return False
+        return eventtime - old[1] >= STABLE
+
+    def sync(self, head, eventtime, now=False):
+        ext = self.extruders.get(head)
+        lane = ext.tc_lane if ext is not None else None
+        if lane is None or ext.lanes.get(lane.name) is not lane:
+            return False        # a real AFC unit feeds this head
+        present = self.feeder_sensor(head)
+        if not self.settled(('feed', head), present, eventtime) and not now:
+            present = bool(lane._load_state)
+        loaded = self.nozzle_sensor(head)
+        if (loaded is None
+                or not self.settled(('head', head), loaded, eventtime)
+                and not now):
+            loaded = bool(lane.tool_loaded)
+        # (filament at the nozzle with none at the feeder: the end of a spool,
+        # which Sovol's runout is about to handle)
+        changed = False
+        if bool(lane._load_state) != present or bool(lane.prep_state) != present:
+            lane._load_state = lane.prep_state = present
+            lane.loaded_to_hub = present
+            changed = True
+            if present and not loaded:
+                lane.set_loaded(gcmd='callback')
+        if bool(lane.tool_loaded) != loaded:
+            changed = True
+            if loaded:
+                lane.set_tool_loaded(gcmd='callback')
+            else:
+                lane.set_tool_unloaded(gcmd='callback')
+                if present:
+                    # still in the feeder: AFC shows it as ready to load
+                    lane.set_loaded(gcmd='callback')
+        if changed and not present and not loaded:
+            lane.set_unloaded(gcmd='callback')
+        ext._apply_virtual_tool_start_state(loaded)
+        return changed
+
+    def poll(self, eventtime):
+        try:
+            self.track(self.toolhead.mcu.estimated_print_time(eventtime))
+            if (self.afc.prep_done and not self.busy and not self.feeder_busy()
+                    and not self.afc.in_toolchange):
+                changed = False
+                for head in self.extruders:
+                    changed |= self.sync(head, eventtime)
+                # a change by Sovol's own macros or screen
+                name = self.current_extruder()
+                if self.depth == 0 and (changed or name != self.last_extruder):
+                    self.last_extruder = name
+                    self.function.handle_activate_extruder(0, gcmd='callback')
+                    self.afc.save_vars()
+        except Exception:
+            logging.exception("m1d_afc: poll")
+        return self.reactor.monotonic() + POLL
+
+    # commands AFC would answer
+    def cmd_change_tool(self, gcmd):
+        name = gcmd.get_command().upper()
+        if self.depth and name[:1] == 'T' and name[1:].isdigit():
+            self.run("_T_INNER T=%s" % name[1:])
+            return
+        return self.afc_change_tool(gcmd)
+
+    def set_temp(self, gcmd, wait):
+        # Sovol's own M104 and M109, so its meaning stays: no T is T0's heater
+        head = gcmd.get_int('T', None, minval=0)
+        if head is not None and not self.depth:
+            lane = self.afc.lanes.get(self.afc.tool_cmds.get('T%d' % head))
+            if lane is not None:
+                mapped = self.head_of(lane.extruder_obj.th_extruder_name)
+                head = head if mapped is None else mapped
+        self.sovol_temp('M109' if wait else 'M104', gcmd.get_float('S', 0.),
+                        head)
+
+    def sovol_temp(self, name, temp, head):
+        # (_AFC_RENAMED_M104_ can't be run as G-code, but its handler takes its
+        # parameters from the line)
+        name = '_AFC_RENAMED_%s_' % name
+        line = '%s S=%.3f' % (name, temp)
+        if head is not None:
+            line += ' T=%d' % head
+        self.gcode.ready_gcode_handlers[name](
+            self.gcode.create_gcode_command(name, line, {}))
+
+    def cmd_m104(self, gcmd):
+        self.set_temp(gcmd, False)
+
+    def cmd_m109(self, gcmd, wait=True):
+        self.set_temp(gcmd, wait)
+
+    def run(self, script):
+        self.gcode.run_script_from_command(script)
+
+    def wait_feeder(self, gcmd):
+        end = self.reactor.monotonic() + FEED_TIMEOUT
+        run = self.feeder.runtime
+        while run.loading or run.unloading or run.channel_change_in_progress:
+            if self.printer.is_shutdown() or self.reactor.monotonic() > end:
+                raise gcmd.error("M1D_AFC: Sovol's feeder did not finish")
+            self.reactor.pause(self.reactor.monotonic() + .1)
+
+    def begin(self, gcmd):
+        """The head and temperature for a load or unload, or an error"""
+        head = gcmd.get_int('HEAD', minval=0, maxval=HEADS)
+        if self.current_head() != head:
+            raise gcmd.error("M1D_AFC: T%d is not the active head" % head)
+        heater = self.heater(head)
+        temp = heater.get_temp(self.reactor.monotonic())[1]
+        if temp < heater.min_extrude_temp:
+            raise gcmd.error("M1D_AFC: T%d has no temperature set for this"
+                             % head)
+        return head, int(temp)
+
+    # Moves to the head's purge place at its temperature, runs `steps` there
+    # and parks again as Sovol's screen does it
+    def at_purge(self, head, temp, steps):
+        var = "SET_GCODE_VARIABLE MACRO=_global_var VARIABLE=%s VALUE=%s"
+        self.depth += 1
+        self.busy = True
+        try:
+            if head:
+                self.run(var % ('flexible_head_heating_completed', 'False'))
+                self.run(var % ('last_preheat_nozzle', '-1'))
+                self.run("_AUX_PREHEAT T=%d N=%d" % (temp, head))
+                park = "_CLEAR_EXTRUDER_FILAMENT_COOLING N=%d" % head
+            else:
+                self.run(var % ('fixed_head_heating_completed', 'False'))
+                self.run("_HEATING_NOZZLE T=%d" % temp)
+                park = "_CLEAR_EXTRUDER_COOLING"
+            try:
+                steps()
+            finally:
+                if not self.printer.is_shutdown():
+                    self.run(park)
+                    # (Sovol's macro turns the head off)
+                    self.sovol_temp('M104', temp, head)
+        finally:
+            self.busy = False
+            self.depth -= 1
+
+    def cmd_load(self, gcmd):
+        head, temp = self.begin(gcmd)
+
+        def steps():
+            if not head:
+                self.run("_EXTRUDERF_LOAD")
+                return
+            self.wait_feeder(gcmd)
+            self.run("SELECT_CHANNEL NOZZLE=%d" % head)
+            self.wait_feeder(gcmd)
+            self.run("AUX_FEED_LOAD_FILAMENT")
+            self.wait_feeder(gcmd)
+            if not self.sensor('nozzle_filament_1'):
+                raise gcmd.error("M1D_AFC: no filament at T%d after the load"
+                                 % head)
+            # Sovol's macro: its own load ends at once, then it purges
+            self.run("_FLEXIBL_LOAD_FILAMENT")
+            self.wait_feeder(gcmd)
+        self.at_purge(head, temp, steps)
+        self.extruders[head]._apply_virtual_tool_start_state(True)
+
+    def cmd_unload(self, gcmd):
+        head, temp = self.begin(gcmd)
+
+        def steps():
+            if not head:
+                self.run("_EXTRUDERF_UNLOAD")
+                return
+            self.wait_feeder(gcmd)
+            self.run("SELECT_CHANNEL NOZZLE=%d" % head)
+            self.wait_feeder(gcmd)
+            self.run("_FLEXIBL_UNLOAD_FILAMENT")
+            self.wait_feeder(gcmd)
+            if self.sensor('nozzle_filament_1'):
+                raise gcmd.error("M1D_AFC: T%d still has filament after the"
+                                 " unload" % head)
+        self.at_purge(head, temp, steps)
+        self.extruders[head]._apply_virtual_tool_start_state(False)
+
+    def cmd_status(self, gcmd):
+        out = ["head: %s" % self.current_extruder()]
+        for head in sorted(self.extruders):
+            ext = self.extruders[head]
+            lane = ext.tc_lane
+            out.append("T%d: feeder %s, nozzle sensor %s, loaded %s, map %s,"
+                       " used %.1f mm" % (
+                           head, self.feeder_sensor(head),
+                           self.nozzle_sensor(head),
+                           bool(lane is not None and lane.tool_loaded),
+                           ",".join(lane.map) if lane is not None else "-",
+                           self.standins[head].position if head else 0.))
+        gcmd.respond_info("\n".join(out))
+
+
+def load_config(config):
+    return M1DAFC(config)
