@@ -86,7 +86,9 @@ class M1DAFC:
         self.changer = self.feeder = self.toolhead = None
         self.flex_position = None
         self.last_extruder = None
+        self.spool_head = None  # head whose spool Spoolman has as the active one
         self.seen = {}          # sensor: (state, since)
+        self.early = set()      # heads whose filament was shown before PREP
         self.extruders = {}     # head: AFC_extruder
         self.standins = {}
         for n in range(1, HEADS + 1):
@@ -150,6 +152,7 @@ class M1DAFC:
                 if func is not None and not hasattr(func, 'm1d_afc'):
                     handlers[n] = self.wrap(func)
         self.last_extruder = self.current_extruder()
+        self.before_prep()
         self.reactor.register_timer(self.poll, self.reactor.monotonic() + POLL)
 
     def wrap(self, func):
@@ -280,6 +283,11 @@ class M1DAFC:
         # (filament at the nozzle with none at the feeder: the end of a spool,
         # which Sovol's runout is about to handle)
         changed = False
+        if head in self.early and self.settled(('feed', head), present, eventtime):
+            self.early.discard(head)
+            if present and not loaded:
+                changed = True
+                lane.set_loaded(gcmd='callback')
         if bool(lane._load_state) != present or bool(lane.prep_state) != present:
             lane._load_state = lane.prep_state = present
             lane.loaded_to_hub = present
@@ -300,9 +308,33 @@ class M1DAFC:
         ext._apply_virtual_tool_start_state(loaded)
         return changed
 
+    def before_prep(self):
+        """The feeder's sensors for whoever looks before AFC's PREP is done
+        (LaneTag takes a lane that gets filament then for a new spool)"""
+        for head, ext in self.extruders.items():
+            lane = ext.tc_lane
+            if lane is not None and ext.lanes.get(lane.name) is lane:
+                lane._load_state = lane.prep_state = self.feeder_sensor(head)
+                self.early.add(head)
+
+    def follow_spool(self):
+        """Sovol's change macro can purge the new nozzle before it is done
+        (30 mm, when the nozzle was unused for long), and AFC tells Spoolman
+        about the new spool only after it: the old one would pay"""
+        head = self.current_head()
+        if self.afc.in_toolchange and head not in (None, self.spool_head):
+            ext = self.extruders.get(head)
+            if ext is not None and ext.tc_lane is not None:
+                self.afc.spool.set_active_spool(ext.tc_lane.spool_id)
+        if head is not None:
+            self.spool_head = head
+
     def poll(self, eventtime):
         try:
+            self.follow_spool()
             self.track(self.toolhead.mcu.estimated_print_time(eventtime))
+            if not self.afc.prep_done:
+                self.before_prep()
             if (self.afc.prep_done and not self.busy and not self.feeder_busy()
                     and not self.afc.in_toolchange):
                 changed = False
