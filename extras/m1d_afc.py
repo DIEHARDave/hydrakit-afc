@@ -23,6 +23,7 @@ FLEX = 'flexible_extruder'
 POLL = .5
 STABLE = 1.                     # s a sensor's state has to last
 FEED_TIMEOUT = 300.
+SWAPPING = ('ToolSwap', 'ToolDock', 'ToolPickup')       # AFC's states
 
 # Sovol's commands which name heads (T{n}, M104/M109 T{n}) by their place in
 # the printer. A name which isn't there is skipped.
@@ -273,7 +274,8 @@ class M1DAFC:
         if lane is None or ext.lanes.get(lane.name) is not lane:
             return False        # a real AFC unit feeds this head
         present = self.feeder_sensor(head)
-        if not self.settled(('feed', head), present, eventtime) and not now:
+        settled = self.settled(('feed', head), present, eventtime)
+        if not settled and not now:
             present = bool(lane._load_state)
         loaded = self.nozzle_sensor(head)
         if (loaded is None
@@ -283,7 +285,7 @@ class M1DAFC:
         # (filament at the nozzle with none at the feeder: the end of a spool,
         # which Sovol's runout is about to handle)
         changed = False
-        if head in self.early and self.settled(('feed', head), present, eventtime):
+        if head in self.early and settled:
             self.early.discard(head)
             if present and not loaded:
                 changed = True
@@ -329,8 +331,43 @@ class M1DAFC:
         if head is not None:
             self.spool_head = head
 
+    def tidy(self, eventtime):
+        """An error in Sovol's macros ends AFC's command half way, and AFC
+        would show "Unloading" from then on. With no command running and no
+        print, nothing is under way."""
+        idle = type(self.afc.current_state).IDLE
+        lanes = [e.tc_lane for e in self.extruders.values()
+                 if e.tc_lane is not None
+                 and e.tc_lane.status in ('Tool Loading', 'Tool Unloading')]
+        stuck = bool(lanes or self.afc.in_toolchange
+                     or self.afc.current_state not in (idle, 'Error')
+                     or any(e.status in SWAPPING
+                            for e in self.extruders.values()))
+        waits = (not stuck or self.gcode.mutex.test() or self.busy
+                 or self.feeder_busy() or self.function.in_print())
+        if not self.settled('stuck', not waits, eventtime) or waits:
+            return
+        self.afc.in_toolchange = False
+        self.afc.current_loading = None
+        if self.afc.current_state != 'Error':
+            self.afc.current_state = idle
+        for ext in self.extruders.values():
+            ext.next_pickup = False
+            if ext.status in SWAPPING:
+                ext.status = idle
+        for lane in lanes:
+            if lane.tool_loaded:
+                lane.set_tool_loaded(gcmd='callback')
+            elif lane._load_state:
+                lane.set_loaded(gcmd='callback')
+            else:
+                lane.set_unloaded(gcmd='callback')
+        self.last_extruder = None       # (poll goes on with the rest)
+
     def poll(self, eventtime):
         try:
+            if self.afc.prep_done:
+                self.tidy(eventtime)
             self.follow_spool()
             self.track(self.toolhead.mcu.estimated_print_time(eventtime))
             if not self.afc.prep_done:
@@ -426,6 +463,11 @@ class M1DAFC:
                 park = "_CLEAR_EXTRUDER_COOLING"
             try:
                 steps()
+            except self.printer.command_error as e:
+                # for AFC's panel: Sovol's own error is only in the console
+                self.afc.error.AFC_error("T%d: %s" % (head, e), pause=False,
+                                         gcmd=None)
+                raise
             finally:
                 if not self.printer.is_shutdown():
                     self.run(park)

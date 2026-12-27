@@ -58,6 +58,10 @@ the folder and renames the config to `AFC.removed-<date>`.
   can purge 30 mm during the change, which the new spool then pays.
 - On a runout Sovol's feeder pauses the print and pulls the rest back. AFC only
   shows the lane as empty.
+- Load T1-T6 before a print which uses them. Sovol checks for filament when it
+  picks a head up, and pauses the print if the nozzle is empty.
+- When Sovol's feeder fails, AFC's panel shows its error. Outside a print the
+  lane goes back to what the sensors say, so you can try again.
 - `AFC_HEAD_STATUS` prints what the module sees.
 
 ## Tested on the emulator
@@ -65,7 +69,8 @@ the folder and renames the config to `AFC.removed-<date>`.
 - All seven heads: pick up, load, and heat the right nozzle. Prints with two and
   with four heads.
 - Unload, load again, a remapped head, pause and resume on both kinds of head,
-  cancel, runout.
+  cancel, runout (also with "Infinite Spool" set).
+- A failed unload, and filament pulled out during a load, outside a print.
 - Install, install again, repair, `--reset-config`, uninstall, `--purge`, and
   the refusals. After an uninstall Klipper's files and `printer.cfg` are what
   they were.
@@ -73,8 +78,26 @@ the folder and renames the config to `AFC.removed-<date>`.
   order: tags to all seven lanes, a spool moved to another lane, filament put in
   after the scan, restarts, a print with each spool's usage in Spoolman.
 
+- The AFC panels of Mainsail 2.20.0 and Fluidd 1.39.0, see below.
+
 After a full unload the emulated feeder can't grip the filament until it is
 pushed in again. A real M1D may differ.
+
+## The AFC panel in Mainsail and Fluidd
+
+The Mainsail that Sovol ships (2.13.2) has no AFC panel. Everything else in it
+works with AFC installed, and `T0` to `T6` and AFC's commands work from its
+console. For the panel you need a newer Mainsail, or Fluidd. The installer
+doesn't change your web interface.
+
+- Load, unload, tool mapping and spool work from both panels. Fluidd also has
+  a button per head which picks it up or puts it back.
+- Eject on a lane that isn't loaded does nothing but show a warning: pull the
+  filament out of the feeder by hand.
+- "Infinite Spool" can be set in the panel, but does nothing here: on a
+  runout Sovol's feeder pauses the print and no other head takes over.
+- Fluidd 1.39.0 stopped updating after Klipper restarted, twice on the emulator,
+  all of it and not only the AFC panel. Reload the page. Mainsail went on.
 
 ## lanetag-klipper next to AFC
 
@@ -88,5 +111,5 @@ own touchscreen.
 - copy and mirror mode
 - a jam, a head that isn't picked up, a nozzle changer fault
 - infinite spool (going on with another head after a runout): not supported
-- Mainsail's and Fluidd's AFC panels, the touchscreen
+- the touchscreen
 - pressure advance per spool from lanetag-klipper with AFC

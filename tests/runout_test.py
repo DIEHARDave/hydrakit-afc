@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pulls head 1's filament out at the feeder while head 1 prints. Sovol's
-feeder has to pause the print, once, and AFC has to see the empty lane."""
+feeder has to pause the print, once, and AFC has to see the empty lane.
+usage: runout_test.py [LANE], with "Infinite Spool" set to LANE: no change"""
 import json
 import os
 import sys
@@ -37,6 +38,8 @@ def main():
     if sim.query('print_stats')['print_stats']['state'] in ('printing', 'paused'):
         sys.exit('a print is running: stopped')
     print(sim.gcode('SET_MAP LANE=T1 MAP=T5')[0])
+    lane = sys.argv[1] if len(sys.argv) > 1 else 'NONE'
+    print(sim.gcode('SET_RUNOUT LANE=T1 RUNOUT=' + lane)[0])
     sim.gcode('SDCARD_PRINT_FILE FILENAME=remap_pause.gcode')
     if not until(lambda s: s['nozzle_changer']['current_nozzle_id'] == 1
                  and 159 <= s['gcode_move']['position'][0] <= 191
