@@ -84,6 +84,7 @@ class M1DAFC:
         extra = config.get('physical_macros', '')
         self.physical_names = PHYSICAL + extra.replace(',', ' ').split()
         self.depth = 0          # inside this many of Sovol's own commands
+        self.resuming = False   # inside Sovol's RESUME
         self.busy = False       # our own load or unload is running
         self.changer = self.feeder = self.toolhead = None
         self.flex_position = None
@@ -139,31 +140,34 @@ class M1DAFC:
                     lambda h=head: self.after_swap(h))
 
     def ready(self):
-        # A command is wrapped where it is registered, so the names AFC gave
-        # Sovol's PAUSE and RESUME count too
-        names = set(self.physical_names)
-        for n in list(names):
-            names.add('_AFC_RENAMED_%s_' % n)
-        # AFC's own PAUSE and RESUME stay as they are: they call Sovol's
-        for n in ('PAUSE', 'RESUME'):
-            names.discard(n)
+        # AFC's PREP takes over PAUSE and RESUME later and gives Sovol's a new
+        # name: they are wrapped now, and PREP renames the wrapped ones.
         for handlers in (self.gcode.ready_gcode_handlers,
                          self.gcode.base_gcode_handlers):
-            for n in names:
+            for n in self.physical_names:
+                renamed = '_AFC_RENAMED_%s_' % n
+                if renamed in handlers:
+                    n = renamed         # AFC's own stays as it is
                 func = handlers.get(n)
                 if func is not None and not hasattr(func, 'm1d_afc'):
-                    handlers[n] = self.wrap(func)
+                    handlers[n] = self.wrap(func, 'RESUME' in n)
         self.last_extruder = self.current_extruder()
         self.before_prep()
         self.reactor.register_timer(self.poll, self.reactor.monotonic() + POLL)
 
-    def wrap(self, func):
+    def wrap(self, func, resume=False):
         def physical(gcmd):
             self.depth += 1
+            before, self.resuming = self.resuming, self.resuming or resume
             try:
                 return func(gcmd)
+            except self.printer.command_error as e:
+                if self.depth == 1 and self.afc.in_toolchange:
+                    self.show_error("Sovol's head change: %s" % e)
+                raise
             finally:
                 self.depth -= 1
+                self.resuming = before
         physical.m1d_afc = True
         return physical
 
@@ -205,22 +209,29 @@ class M1DAFC:
     def after_swap(self, head):
         # In place of AFC's activation: Sovol's macro did it. An error here
         # makes AFC pause the print instead of going on with the wrong head.
-        if self.current_head() != head:
-            raise self.gcode.error(
-                "M1D_AFC: T%d was not picked up (disabled, or a nozzle changer"
-                " fault)" % head)
-        # In a print Sovol picks up no head with an empty nozzle: it pauses and
-        # lets the heads cool. AFC would go on and load it, cold.
         eventtime = self.reactor.monotonic()
-        if self.changer.get_status(eventtime)['system_state'] == 'FAULT':
-            if self.nozzle_sensor(head) or self.sensor('nozzle_filament_1'):
-                msg = "M1D_AFC: Sovol's nozzle changer reports a fault at T%d"
-            else:
-                msg = ("M1D_AFC: T%d is empty, so the print is paused. Load it,"
-                       " then resume.")
-            self.afc.error.AFC_error(msg % head, pause=False, gcmd=None)
-            raise self.gcode.error(msg % head)
+        fault = self.changer.get_status(eventtime)['system_state'] == 'FAULT'
+        msg = None
+        if self.current_head() != head:
+            msg = ("T%d was not picked up (%s). Sovol's message is in the"
+                   " console." % (head, "a nozzle changer fault" if fault else
+                                  "a nozzle changer problem, or disabled"))
+        elif fault and self.sensor('nozzle_filament_1'):
+            msg = "Sovol's nozzle changer reports a fault at T%d" % head
+        elif fault:
+            # In a print Sovol picks up no head with an empty nozzle: it pauses
+            # and lets the heads cool. AFC would go on and load it, cold.
+            msg = ("T%d is empty, so the print is paused. Load it, then"
+                   " resume." % head)
+        if msg is not None:
+            self.show_error("M1D_AFC: " + msg)
+            raise self.gcode.error("M1D_AFC: " + msg)
         self.sync(head, eventtime, now=True)
+
+    def show_error(self, msg):
+        """For AFC's panel, which would only show that something unexpected
+        happened. The caller raises: AFC pauses then if it has to."""
+        self.afc.error.AFC_error(msg, pause=False, gcmd=None)
 
     def save_pos(self):
         had = self.afc.position_saved
@@ -347,13 +358,16 @@ class M1DAFC:
         """An error in Sovol's macros ends AFC's command half way, and AFC
         would show "Unloading" from then on. With no command running and no
         print going on, nothing is under way. A paused print keeps AFC's error
-        and the place to go back to."""
+        and the place to go back to. Otherwise that place is dropped: AFC keeps
+        it until a print starts, and the next head change would go down to the
+        old Z, wherever the head was moved to since."""
         paused = self.function.is_paused()
         idle = type(self.afc.current_state).IDLE
         lanes = [e.tc_lane for e in self.extruders.values()
                  if e.tc_lane is not None
                  and e.tc_lane.status in ('Tool Loading', 'Tool Unloading')]
-        stuck = bool(lanes or self.afc.in_toolchange and not paused
+        stuck = bool(lanes or not paused and (self.afc.in_toolchange
+                                              or self.afc.position_saved)
                      or self.afc.current_state not in (idle, 'Error')
                      or any(e.status in SWAPPING
                             for e in self.extruders.values()))
@@ -363,7 +377,7 @@ class M1DAFC:
         if not self.settled('stuck', not waits, eventtime) or waits:
             return
         if not paused:
-            self.afc.in_toolchange = False
+            self.afc.in_toolchange = self.afc.position_saved = False
         self.afc.current_loading = None
         if self.afc.current_state != 'Error':
             self.afc.current_state = idle
@@ -408,7 +422,18 @@ class M1DAFC:
     def cmd_change_tool(self, gcmd):
         name = gcmd.get_command().upper()
         if self.depth and name[:1] == 'T' and name[1:].isdigit():
-            self.run("_T_INNER T=%s" % name[1:])
+            head = int(name[1:])
+            self.run("_T_INNER T=%d" % head)
+            # Sovol's RESUME goes on with the print even when its head change
+            # failed: an error here keeps the print paused.
+            if self.resuming:
+                state = self.changer.get_status(self.reactor.monotonic())
+                if (self.current_head() != head
+                        or head and state['system_state'] == 'FAULT'):
+                    msg = ("M1D_AFC: T%d was not picked up, so the print stays"
+                           " paused. Sovol's message is in the console." % head)
+                    self.show_error(msg)
+                    raise self.gcode.error(msg)
             return
         return self.afc_change_tool(gcmd)
 
@@ -482,8 +507,7 @@ class M1DAFC:
                 steps()
             except self.printer.command_error as e:
                 # for AFC's panel: Sovol's own error is only in the console
-                self.afc.error.AFC_error("T%d: %s" % (head, e), pause=False,
-                                         gcmd=None)
+                self.show_error("T%d: %s" % (head, e))
                 raise
             finally:
                 if not self.printer.is_shutdown():

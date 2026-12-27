@@ -66,6 +66,12 @@ the folder and renames the config to `AFC.removed-<date>`.
   has no such limit.
 - When Sovol's feeder fails, AFC's panel shows its error. Outside a print the
   lane goes back to what the sensors say, so you can try again.
+- When Sovol's nozzle changer fails, AFC's panel says which head was not picked
+  up; Sovol's own message with the cause is in the console. In a print it is
+  paused: put the heads right and resume, which picks the head up again. If that
+  fails too, the print stays paused. Outside a print, change the head again.
+- AFC adds "An unexpected error occurred ... report this issue to developers"
+  to such an error. It is AFC's text for any error, so ignore it.
 - `AFC_HEAD_STATUS` prints what the module sees.
 
 ## Tested on the emulator
@@ -77,6 +83,11 @@ the folder and renames the config to `AFC.removed-<date>`.
 - A failed unload, and filament pulled out during a load, outside a print.
 - A print that comes to an empty head: the pause, a load that fails, a load that
   works, resume, and the print to its end.
+- Nozzle changer faults, in a print and outside: a head missing from its dock, a
+  head that isn't picked up, a head that doesn't stay in its dock, and a second
+  head gone from its dock. Each with the repair, resume, and the print to its
+  end. Also resume before the repair, and cancel instead of resume.
+- Pause and resume with T1 and T5 trading places in AFC's map.
 - Install, install again, repair, `--reset-config`, uninstall, `--purge`, and
   the refusals. After an uninstall Klipper's files and `printer.cfg` are what
   they were.
@@ -115,7 +126,8 @@ own touchscreen.
 
 - a real M1D
 - copy and mirror mode
-- a jam, a head that isn't picked up, a nozzle changer fault
+- a jam in a nozzle
+- a nozzle whose temperature sensor fails, and a broken dock or lock sensor
 - infinite spool (going on with another head after a runout): not supported
 - the touchscreen
 - pressure advance per spool from lanetag-klipper with AFC
