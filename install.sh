@@ -1,5 +1,5 @@
 #!/bin/bash
-# M1D_AFC installer: AFC-Klipper-Add-On on the Sovol M1D's stock Klipper.
+# hydrakit-afc installer: AFC-Klipper-Add-On on the Sovol M1D's stock Klipper.
 # Run it on the printer as the user Klipper runs as (sovol), not root.
 # Running it again is safe: it repairs links and keeps your AFC config.
 #

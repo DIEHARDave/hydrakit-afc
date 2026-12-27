@@ -1,10 +1,13 @@
-# M1D_AFC
+# hydrakit-afc
 
 **EXPERIMENTAL. Tested on an emulated M1D only, never on a real printer.**
 
 [AFC-Klipper-Add-On](https://github.com/AFCProject/AFC-Klipper-Add-On) on the
 Sovol M1D: its seven heads (T0 fixed, T1-T6 changeable) as seven AFC lanes,
 each loaded by Sovol's own feeder. AFC and Sovol's files stay unmodified.
+
+Made to be a plugin of HydraKit, a plugin system for the M1D that is not
+released yet. It also installs on its own, as below.
 
 | File | |
 | --- | --- |
@@ -16,10 +19,11 @@ each loaded by Sovol's own feeder. AFC and Sovol's files stay unmodified.
 
 ## Install and uninstall
 
-On the printer, as its normal user, with this folder in the home folder:
+On the printer, as its normal user (`sovol`, not root):
 
 ```
-~/M1D_AFC/install.sh
+git clone https://github.com/DIEHARDave/hydrakit-afc.git ~/hydrakit-afc
+~/hydrakit-afc/install.sh
 ```
 
 It stops with nothing changed if this isn't an M1D, another AFC setup is there,
@@ -37,7 +41,7 @@ keep their spools. Run it again after a Sovol firmware update too, which may
 remove the links or the include line.
 
 ```
-~/M1D_AFC/uninstall.sh
+~/hydrakit-afc/uninstall.sh
 ```
 
 This puts Klipper and `printer.cfg` back and removes AFC's lanes from

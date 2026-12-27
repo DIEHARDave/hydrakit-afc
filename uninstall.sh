@@ -1,5 +1,5 @@
 #!/bin/bash
-# Takes M1D_AFC out: Klipper runs as Sovol made it. Run it as the user Klipper
+# Takes hydrakit-afc out: Klipper runs as Sovol made it. Run it as the user Klipper
 # runs as (sovol), not root.
 #
 #   uninstall.sh            your AFC config and AFC's clone stay, so install.sh
