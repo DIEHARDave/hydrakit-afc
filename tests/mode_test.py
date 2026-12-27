@@ -16,7 +16,7 @@ import sys
 import time
 import urllib.request
 import sim
-from changer_test import CONTROL, Watch, check, failed, on_head, quiet
+from changer_test import CONTROL, Watch, check, failed, own_map, quiet
 
 def path(since=None):
     url = CONTROL + '/path' + ('' if since is None else '?since=%d' % since)
@@ -73,6 +73,7 @@ def main(mode, action, head):
     w = Watch()
     if sim.query('print_stats')['print_stats']['state'] in ('printing', 'paused'):
         sys.exit('a print is running: stopped')
+    own_map()
     if head != 1:
         sim.gcode('SET_MAP LANE=T1 MAP=T%d' % head)
         sim.gcode('SET_MAP LANE=T%d MAP=T1' % head)

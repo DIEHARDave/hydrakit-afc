@@ -115,6 +115,11 @@ class Watch:
                                            or "Sovol's head change" in m)
                    for m in self.console)
 
+def own_map():
+    # (another test may have left T5 on lane T1)
+    for lane in ('T1', 'T5'):
+        sim.gcode('SET_MAP LANE=%s MAP=%s' % (lane, lane))
+
 def check(what, ok):
     print('PASS' if ok else 'FAIL', what, flush=True)
     if not ok:
@@ -200,6 +205,7 @@ def swapped(w):
 if __name__ == '__main__':
     if sim.query('print_stats')['print_stats']['state'] in ('printing', 'paused'):
         sys.exit('a print is running: stopped')
+    own_map()
     if sys.argv[1] == 'swapped':
         swapped(Watch())
     for fault_name in sys.argv[2:]:
