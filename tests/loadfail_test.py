@@ -3,6 +3,7 @@
 Sovol pauses at the empty head, and AFC must not load it by itself then.
 usage: loadfail_test.py fail     print up to that pause
        loadfail_test.py pull     load it, and pull the filament out meanwhile
+       loadfail_test.py empty    RESUME without a load: it has to stay paused
        loadfail_test.py resume   filament in again, load it, RESUME, to the end
 Prints each change of state, and the console without temperatures."""
 import json
@@ -90,6 +91,16 @@ def pull(w):
     print('pulled', flush=True)
     end(w, w.until(lambda s: done, 400))
 
+def empty(w):
+    done = []
+    threading.Thread(target=lambda: done.append(sim.gcode('RESUME')[0]),
+                     daemon=True).start()
+    w.until(lambda s: done, 500)
+    if not any('T1 is empty' in m for m in w.console):
+        sys.exit('NO MESSAGE')
+    end(w, w.look())
+    print('PASS stays paused')
+
 def resume(w, script):
     filament(True)
     time.sleep(6)
@@ -106,4 +117,4 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['resume']:
         resume(Watch(), sys.argv[2:])
         sys.exit()
-    (pull if sys.argv[1:2] == ['pull'] else fail)(Watch())
+    {'pull': pull, 'empty': empty}.get(sys.argv[1], fail)(Watch())

@@ -62,6 +62,15 @@ the folder and renames the config to `AFC.removed-<date>`.
   picks a head up, and pauses the print if the nozzle is empty. Then load the
   head from AFC's panel or with `CHANGE_TOOL LANE=T1`, and resume: the print goes
   on with that head. If that load fails, put the filament right and load again.
+- Load a head as often as needed while a print is paused: `RESUME` goes back to
+  the place, height and extrusion mode the print had.
+- `RESUME` stays paused while the head it goes on with is empty. Sovol's own
+  check is content with filament at the feeder, and would print without any.
+  `RESUME CLOG_OK=1` skips this, as it skips Sovol's checks.
+- Copy and mirror mode are Sovol's `COPY_PRINT` and `MIRROR_PRINT`: AFC shows T0
+  as the active lane. Moonraker counts filament for one spool only, so what the
+  second head uses is not taken off its spool in Spoolman (from Moonraker's
+  code, not tested).
 - AFC loads and unloads only with the head set to 170 °C or more. Sovol's config
   has no such limit.
 - When Sovol's feeder fails, AFC's panel shows its error. Outside a print the
@@ -87,6 +96,11 @@ the folder and renames the config to `AFC.removed-<date>`.
   head that isn't picked up, a head that doesn't stay in its dock, and a second
   head gone from its dock. Each with the repair, resume, and the print to its
   end. Also resume before the repair, and cancel instead of resume.
+- Copy and mirror mode, with head 1 and with a remapped head 5: the second
+  carriage's position and both extruders' feed, measured at the emulated motors,
+  before and after a pause. Cancel.
+- A runout in a print with one head and in copy mode: resume with the head
+  empty, a new load, resume, height and feed afterwards.
 - Pause and resume with T1 and T5 trading places in AFC's map.
 - Install, install again, repair, `--reset-config`, uninstall, `--purge`, and
   the refusals. After an uninstall Klipper's files and `printer.cfg` are what
@@ -125,7 +139,7 @@ own touchscreen.
 ## Not tested or not done
 
 - a real M1D
-- copy and mirror mode
+- copy and mirror mode: a runout of T0, a nozzle changer fault
 - a jam in a nozzle
 - a nozzle whose temperature sensor fails, and a broken dock or lock sensor
 - infinite spool (going on with another head after a runout): not supported

@@ -84,7 +84,7 @@ class M1DAFC:
         extra = config.get('physical_macros', '')
         self.physical_names = PHYSICAL + extra.replace(',', ' ').split()
         self.depth = 0          # inside this many of Sovol's own commands
-        self.resuming = False   # inside Sovol's RESUME
+        self.resuming = None    # inside Sovol's RESUME: checked, unchecked
         self.busy = False       # our own load or unload is running
         self.changer = self.feeder = self.toolhead = None
         self.flex_position = None
@@ -158,7 +158,11 @@ class M1DAFC:
     def wrap(self, func, resume=False):
         def physical(gcmd):
             self.depth += 1
-            before, self.resuming = self.resuming, self.resuming or resume
+            before = self.resuming
+            if resume:
+                # (CLOG_OK=1 is Sovol's way to resume without its checks)
+                self.resuming = ('unchecked' if gcmd.get_int('CLOG_OK', 0)
+                                 else 'checked')
             try:
                 return func(gcmd)
             except self.printer.command_error as e:
@@ -240,6 +244,13 @@ class M1DAFC:
             self.saved_head = self.current_head()
 
     def restore_pos(self, move_z_first=True):
+        # A lane loaded while the print is paused: the place to go back to, and
+        # the extrusion mode with it, are for RESUME. AFC would go down to the
+        # print now, and RESUME would leave the head too high and in M82.
+        if self.function.is_paused():
+            if self.afc.current_state != 'Error':
+                self.afc.current_state = type(self.afc.current_state).IDLE
+            return
         # The two carriages don't reach the same X, and Sovol's change leaves
         # the new head beside the bed for the slicer's next move. So AFC only
         # goes back to a place the same head was at; Z and the rest as usual.
@@ -279,6 +290,16 @@ class M1DAFC:
                 or status['system_state'] != 'IDLE'):
             return None
         return self.sensor('nozzle_filament_1')
+
+    def empty(self, head):
+        """No filament at a head which was picked up just now: its sensor may
+        take a moment"""
+        end = self.reactor.monotonic() + STABLE
+        while self.nozzle_sensor(head) is False:
+            if self.reactor.monotonic() > end:
+                return True
+            self.reactor.pause(self.reactor.monotonic() + .1)
+        return False
 
     def feeder_busy(self):
         run = getattr(self.feeder, 'runtime', None)
@@ -428,10 +449,16 @@ class M1DAFC:
             # failed: an error here keeps the print paused.
             if self.resuming:
                 state = self.changer.get_status(self.reactor.monotonic())
+                msg = None
                 if (self.current_head() != head
                         or head and state['system_state'] == 'FAULT'):
                     msg = ("M1D_AFC: T%d was not picked up, so the print stays"
                            " paused. Sovol's message is in the console." % head)
+                elif self.resuming == 'checked' and self.empty(head):
+                    # Sovol is content with filament at the feeder
+                    msg = ("M1D_AFC: T%d is empty, so the print stays paused."
+                           " Load it, then resume." % head)
+                if msg is not None:
                     self.show_error(msg)
                     raise self.gcode.error(msg)
             return
