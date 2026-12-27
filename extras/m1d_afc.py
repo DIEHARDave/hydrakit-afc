@@ -23,6 +23,7 @@ FLEX = 'flexible_extruder'
 POLL = .5
 STABLE = 1.                     # s a sensor's state has to last
 FEED_TIMEOUT = 300.
+MIN_TEMP = 170                  # Sovol's config allows extrusion at 0 C
 SWAPPING = ('ToolSwap', 'ToolDock', 'ToolPickup')       # AFC's states
 
 # Sovol's commands which name heads (T{n}, M104/M109 T{n}) by their place in
@@ -208,7 +209,18 @@ class M1DAFC:
             raise self.gcode.error(
                 "M1D_AFC: T%d was not picked up (disabled, or a nozzle changer"
                 " fault)" % head)
-        self.sync(head, self.reactor.monotonic(), now=True)
+        # In a print Sovol picks up no head with an empty nozzle: it pauses and
+        # lets the heads cool. AFC would go on and load it, cold.
+        eventtime = self.reactor.monotonic()
+        if self.changer.get_status(eventtime)['system_state'] == 'FAULT':
+            if self.nozzle_sensor(head) or self.sensor('nozzle_filament_1'):
+                msg = "M1D_AFC: Sovol's nozzle changer reports a fault at T%d"
+            else:
+                msg = ("M1D_AFC: T%d is empty, so the print is paused. Load it,"
+                       " then resume.")
+            self.afc.error.AFC_error(msg % head, pause=False, gcmd=None)
+            raise self.gcode.error(msg % head)
+        self.sync(head, eventtime, now=True)
 
     def save_pos(self):
         had = self.afc.position_saved
@@ -334,20 +346,24 @@ class M1DAFC:
     def tidy(self, eventtime):
         """An error in Sovol's macros ends AFC's command half way, and AFC
         would show "Unloading" from then on. With no command running and no
-        print, nothing is under way."""
+        print going on, nothing is under way. A paused print keeps AFC's error
+        and the place to go back to."""
+        paused = self.function.is_paused()
         idle = type(self.afc.current_state).IDLE
         lanes = [e.tc_lane for e in self.extruders.values()
                  if e.tc_lane is not None
                  and e.tc_lane.status in ('Tool Loading', 'Tool Unloading')]
-        stuck = bool(lanes or self.afc.in_toolchange
+        stuck = bool(lanes or self.afc.in_toolchange and not paused
                      or self.afc.current_state not in (idle, 'Error')
                      or any(e.status in SWAPPING
                             for e in self.extruders.values()))
         waits = (not stuck or self.gcode.mutex.test() or self.busy
-                 or self.feeder_busy() or self.function.in_print())
+                 or self.feeder_busy()
+                 or self.function.in_print() and not paused)
         if not self.settled('stuck', not waits, eventtime) or waits:
             return
-        self.afc.in_toolchange = False
+        if not paused:
+            self.afc.in_toolchange = False
         self.afc.current_loading = None
         if self.afc.current_state != 'Error':
             self.afc.current_state = idle
@@ -373,7 +389,8 @@ class M1DAFC:
             if not self.afc.prep_done:
                 self.before_prep()
             if (self.afc.prep_done and not self.busy and not self.feeder_busy()
-                    and not self.afc.in_toolchange):
+                    and not (self.afc.in_toolchange
+                             and self.gcode.mutex.test())):
                 changed = False
                 for head in self.extruders:
                     changed |= self.sync(head, eventtime)
@@ -440,9 +457,9 @@ class M1DAFC:
             raise gcmd.error("M1D_AFC: T%d is not the active head" % head)
         heater = self.heater(head)
         temp = heater.get_temp(self.reactor.monotonic())[1]
-        if temp < heater.min_extrude_temp:
-            raise gcmd.error("M1D_AFC: T%d has no temperature set for this"
-                             % head)
+        if temp < max(MIN_TEMP, heater.min_extrude_temp):
+            raise gcmd.error("M1D_AFC: T%d is set to %d C, too cold to load or"
+                             " unload" % (head, temp))
         return head, int(temp)
 
     # Moves to the head's purge place at its temperature, runs `steps` there

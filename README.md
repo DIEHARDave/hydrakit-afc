@@ -59,7 +59,11 @@ the folder and renames the config to `AFC.removed-<date>`.
 - On a runout Sovol's feeder pauses the print and pulls the rest back. AFC only
   shows the lane as empty.
 - Load T1-T6 before a print which uses them. Sovol checks for filament when it
-  picks a head up, and pauses the print if the nozzle is empty.
+  picks a head up, and pauses the print if the nozzle is empty. Then load the
+  head from AFC's panel or with `CHANGE_TOOL LANE=T1`, and resume: the print goes
+  on with that head. If that load fails, put the filament right and load again.
+- AFC loads and unloads only with the head set to 170 °C or more. Sovol's config
+  has no such limit.
 - When Sovol's feeder fails, AFC's panel shows its error. Outside a print the
   lane goes back to what the sensors say, so you can try again.
 - `AFC_HEAD_STATUS` prints what the module sees.
@@ -71,6 +75,8 @@ the folder and renames the config to `AFC.removed-<date>`.
 - Unload, load again, a remapped head, pause and resume on both kinds of head,
   cancel, runout (also with "Infinite Spool" set).
 - A failed unload, and filament pulled out during a load, outside a print.
+- A print that comes to an empty head: the pause, a load that fails, a load that
+  works, resume, and the print to its end.
 - Install, install again, repair, `--reset-config`, uninstall, `--purge`, and
   the refusals. After an uninstall Klipper's files and `printer.cfg` are what
   they were.
