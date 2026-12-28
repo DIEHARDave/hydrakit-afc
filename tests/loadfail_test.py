@@ -96,7 +96,8 @@ def empty(w):
     threading.Thread(target=lambda: done.append(sim.gcode('RESUME')[0]),
                      daemon=True).start()
     w.until(lambda s: done, 500)
-    if not any('T1 is empty' in m for m in w.console):
+    # Sovol's own RESUME refuses when the feeder is empty too
+    if not any('T1 is empty' in m or 'RESUME REJECTED' in m for m in w.console):
         sys.exit('NO MESSAGE')
     end(w, w.look())
     print('PASS stays paused')

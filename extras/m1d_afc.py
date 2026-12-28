@@ -17,6 +17,8 @@
 # Copyright (C) 2026 DIEHARDave
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+import os
+import sys
 
 HEADS = 6                       # changeable heads, T1..T6
 FLEX = 'flexible_extruder'
@@ -39,6 +41,19 @@ PHYSICAL = """
     _AUTO_CALC_X_ROT AUX_FEED_UNLOAD_SYNC_SEQUENCE _CLOG_RETRY_NOZZLE
     Z_OFFSET_CALIBRATION QUAD_GANTRY_LEVEL BED_MESH_CALIBRATE
 """.split()
+
+
+def add_afc_lib():
+    """Newer AFC keeps part of its code in a Python package, lib/src/afc_lib
+    beside its extras folder, and its own installer puts that into Klipper's
+    environment with pip. It has no dependencies, so it is enough to make it
+    known here, before AFC is loaded: nothing to install or to remove, and it
+    always fits the AFC that is linked."""
+    afc = os.path.realpath(os.path.join(os.path.dirname(__file__), 'AFC.py'))
+    lib = os.path.join(os.path.dirname(os.path.dirname(afc)), 'lib', 'src')
+    if (os.path.isfile(os.path.join(lib, 'afc_lib', '__init__.py'))
+            and lib not in sys.path):
+        sys.path.insert(0, lib)
 
 
 class HeadExtruder:
@@ -97,6 +112,7 @@ class M1DAFC:
         for n in range(1, HEADS + 1):
             self.standins[n] = HeadExtruder(self, n)
             self.printer.add_object('extruder%d' % n, self.standins[n])
+        add_afc_lib()
         # (before AFC is loaded: this handler has to run before AFC's)
         self.printer.register_event_handler('klippy:connect', self.connect)
         self.printer.register_event_handler('klippy:ready', self.ready)
@@ -238,7 +254,11 @@ class M1DAFC:
         self.afc.error.AFC_error(msg, pause=False, gcmd=None)
 
     def save_pos(self):
-        had = self.afc.position_saved
+        # (newer AFC replaces the place of a pause that CLEAR_PAUSE ended)
+        stale = (getattr(self.afc, 'position_saved_for_pause', False)
+                 and not self.afc.in_toolchange
+                 and not self.function.is_paused())
+        had = self.afc.position_saved and not stale
         self.afc_save_pos()
         if self.afc.position_saved and not had:
             self.saved_head = self.current_head()
@@ -399,6 +419,7 @@ class M1DAFC:
             return
         if not paused:
             self.afc.in_toolchange = self.afc.position_saved = False
+            self.afc.position_saved_for_pause = False   # (newer AFC's)
         self.afc.current_loading = None
         if self.afc.current_state != 'Error':
             self.afc.current_state = idle

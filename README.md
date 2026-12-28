@@ -35,6 +35,10 @@ Moonraker doesn't answer, or a print is running or paused. Then it
 - links the modules into Klipper, adds one include line to `printer.cfg` and
   restarts Klipper.
 
+Newer AFC versions than that one keep part of their code in a Python package,
+`afc_lib`. `m1d_afc.py` makes it known to Klipper before it loads AFC, so nothing
+has to be installed in Klipper's Python environment.
+
 Run it again to update or repair: your config stays. `--reset-config` starts
 with a fresh config; the old one is kept as `AFC.backup-<date>`, and the lanes
 keep their spools. Run it again after a Sovol firmware update too, which may
