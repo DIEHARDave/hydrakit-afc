@@ -142,6 +142,10 @@ class M1DAFC:
         self.toolhead = look('toolhead')
         self.changer = look('nozzle_changer')
         self.feeder = look('auxiliary_feed', None)
+        if self.sensor('nozzle_filament_1') is None:
+            raise self.printer.config_error(
+                "[m1d_afc]: this printer's firmware has no nozzle_filament_1"
+                " sensor, so filament at T1 to T6 can't be seen")
         for name, ext in self.printer.lookup_objects('AFC_extruder'):
             head = self.head_of(ext.th_extruder_name)
             if head is None:
@@ -183,7 +187,11 @@ class M1DAFC:
                 return func(gcmd)
             except self.printer.command_error as e:
                 if self.depth == 1 and self.afc.in_toolchange:
-                    self.show_error("Sovol's head change: %s" % e)
+                    head = None
+                    if gcmd.get_command() == '_T_INNER':
+                        head = gcmd.get_int('T', None, minval=0, maxval=HEADS)
+                    self.show_error(self.map_problem(head)
+                                    or "Sovol's head change: %s" % e)
                 raise
             finally:
                 self.depth -= 1
@@ -233,9 +241,10 @@ class M1DAFC:
         fault = self.changer.get_status(eventtime)['system_state'] == 'FAULT'
         msg = None
         if self.current_head() != head:
-            msg = ("T%d was not picked up (%s). Sovol's message is in the"
-                   " console." % (head, "a nozzle changer fault" if fault else
-                                  "a nozzle changer problem, or disabled"))
+            msg = self.map_problem(head) or (
+                "T%d was not picked up (%s). Sovol's message is in the"
+                " console." % (head, "a nozzle changer fault" if fault else
+                               "a nozzle changer problem, or disabled"))
         elif fault and self.sensor('nozzle_filament_1'):
             msg = "Sovol's nozzle changer reports a fault at T%d" % head
         elif fault:
@@ -247,6 +256,36 @@ class M1DAFC:
             self.show_error("M1D_AFC: " + msg)
             raise self.gcode.error("M1D_AFC: " + msg)
         self.sync(head, eventtime, now=True)
+
+    def screen_map(self, head):
+        """The head Sovol's macros pick for this one: firmware 1.8.6 can map
+        heads on the touchscreen, and go on with another one after a runout"""
+        saved = self.printer.lookup_object('save_variables', None)
+        macro = self.printer.lookup_object('gcode_macro _T_INNER', None)
+        if saved is None or 'runout_redirect' not in getattr(
+                macro, 'variables', {}):
+            return head         # an older firmware
+        var = saved.get_status(None)['variables']
+
+        def on(name, default):
+            return str(var.get(name, default)).lower() not in (
+                'false', '0', 'none', '', 'off')
+        order = str(var.get('map_nozzles', '0123456'))
+        if on('map_nozzles_enabled', True) and ''.join(
+                sorted(order)) == '0123456':
+            head = int(order[head])
+        if (macro.variables['runout_redirect']
+                and on('continue_printing_nozzle_enabled', False)
+                and var.get('continue_printing_nozzle_src') == head):
+            head = int(var.get('continue_printing_nozzle_tgt', head))
+        return head
+
+    def map_problem(self, head):
+        other = head if head is None else self.screen_map(head)
+        if other == head:
+            return None
+        return ("The touchscreen's head mapping turns T%d into T%d. With AFC,"
+                " map heads in AFC only." % (head, other))
 
     def show_error(self, msg):
         """For AFC's panel, which would only show that something unexpected
@@ -289,22 +328,32 @@ class M1DAFC:
 
     # filament
     def sensor(self, name):
+        """Filament at this sensor, or None if there is no such sensor"""
         obj = self.printer.lookup_object('filament_switch_sensor ' + name, None)
-        return obj is not None and bool(obj.runout_helper.filament_present)
+        if obj is not None:
+            return bool(obj.runout_helper.filament_present)
+        # (Sovol's firmware 1.8.6 made nozzle_filament_1 a button)
+        obj = self.printer.lookup_object('gcode_button ' + name, None)
+        if obj is not None:
+            return obj.get_status(None)['state'] == 'PRESSED'
+        return None
 
     def feeder_sensor(self, head):
         if not head:
-            return self.sensor('nozzle_filament_0')
+            return bool(self.sensor('nozzle_filament_0'))
         channel = head
         if self.feeder is not None:
             channel = self.feeder.nozzle_to_channel[head]
-        return self.sensor('fil_t%d' % channel)
+        return bool(self.sensor('fil_t%d' % channel))
 
     def nozzle_sensor(self, head):
         """Filament at the nozzle, or None if the printer can't tell now (the
         sensor is on the carriage: a parked head has none)"""
         if not head:
-            return self.sensor('nozzle_filament_0')
+            # T0's head has a switch of its own; nozzle_filament_0 is where its
+            # filament comes in
+            loaded = self.sensor('nozzle_pla')
+            return self.feeder_sensor(head) if loaded is None else loaded
         status = self.changer.get_status(self.reactor.monotonic())
         if (self.carriage_head() != head or status['lock_status'] != 'LOCKED'
                 or status['system_state'] != 'IDLE'):
@@ -488,21 +537,26 @@ class M1DAFC:
     def set_temp(self, gcmd, wait):
         # Sovol's own M104 and M109, so its meaning stays: no T is T0's heater
         head = gcmd.get_int('T', None, minval=0)
-        if head is not None and not self.depth:
+        # MAP=0 is how Sovol's macros say that they mean the physical head
+        # (Klipper reads "M104 T1 MAP=0" as MAP being "=0")
+        use_map = gcmd.get('MAP', '1').lstrip('=') != '0'
+        if head is not None and use_map and not self.depth:
             lane = self.afc.lanes.get(self.afc.tool_cmds.get('T%d' % head))
             if lane is not None:
                 mapped = self.head_of(lane.extruder_obj.th_extruder_name)
                 head = head if mapped is None else mapped
         self.sovol_temp('M109' if wait else 'M104', gcmd.get_float('S', 0.),
-                        head)
+                        head, use_map)
 
-    def sovol_temp(self, name, temp, head):
+    def sovol_temp(self, name, temp, head, use_map=True):
         # (_AFC_RENAMED_M104_ can't be run as G-code, but its handler takes its
         # parameters from the line)
         name = '_AFC_RENAMED_%s_' % name
         line = '%s S=%.3f' % (name, temp)
         if head is not None:
             line += ' T=%d' % head
+        if not use_map:
+            line += ' MAP=0'
         self.gcode.ready_gcode_handlers[name](
             self.gcode.create_gcode_command(name, line, {}))
 
@@ -561,7 +615,7 @@ class M1DAFC:
                 if not self.printer.is_shutdown():
                     self.run(park)
                     # (Sovol's macro turns the head off)
-                    self.sovol_temp('M104', temp, head)
+                    self.sovol_temp('M104', temp, head, False)
         finally:
             self.busy = False
             self.depth -= 1
@@ -572,6 +626,10 @@ class M1DAFC:
         def steps():
             if not head:
                 self.run("_EXTRUDERF_LOAD")
+                if self.empty(head):
+                    raise gcmd.error("M1D_AFC: no filament at T0 after the"
+                                     " load. Push it in as far as the head,"
+                                     " then load again")
                 return
             self.wait_feeder(gcmd)
             self.run("SELECT_CHANNEL NOZZLE=%d" % head)

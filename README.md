@@ -56,7 +56,11 @@ the folder and renames the config to `AFC.removed-<date>`.
 
 - `T0` to `T6`, and `M104`/`M109` with a `T`, mean the AFC lane mapped to that
   number. Inside Sovol's own macros they mean the physical head. Name macros of
-  your own which need the physical head in `physical_macros`.
+  your own which need the physical head in `physical_macros`, or give the
+  command `MAP=0`, as Sovol's firmware 1.8.6 does.
+- Map heads in AFC only. Firmware 1.8.6 has a head mapping of its own on the
+  touchscreen: if that turns a head into another one, AFC stops with a message
+  instead of printing with the wrong head.
 - `M104`/`M109` without a `T` stay T0's heater, as Sovol has it.
 - After a change of head AFC restores Z but not X/Y: the two carriages don't
   reach the same X, and Sovol leaves the new head beside the bed.
@@ -89,9 +93,15 @@ the folder and renames the config to `AFC.removed-<date>`.
   fails too, the print stays paused. Outside a print, change the head again.
 - AFC adds "An unexpected error occurred ... report this issue to developers"
   to such an error. It is AFC's text for any error, so ignore it.
+- T0 has a switch at the head and one where its filament comes in. A lane whose
+  filament is only at the head can be unloaded. To load T0, push the filament in
+  as far as the head first: no feeder does it.
 - `AFC_HEAD_STATUS` prints what the module sees.
 
 ## Tested on the emulator
+
+With Sovol's firmware 1.8.4. With 1.8.6: head changes, loads and unloads, T0 with
+filament at one or both of its switches, and a print with two heads.
 
 - All seven heads: pick up, load, and heat the right nozzle. Prints with two and
   with four heads.
